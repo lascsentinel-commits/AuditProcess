@@ -1,0 +1,1774 @@
+#!/usr/bin/env python3
+# sysaudit - auditoria de recursos (time-series) y control UP/DOWN con estado recordado.
+# Dependencias: python3 stdlib, dialog (recomendado) o whiptail, systemctl, docker,
+#               sensors (opcional), ss, iostat (opcional).
+#
+# SIN ARGUMENTOS abre la GUI (dashboard unificado con colores):
+#   sysaudit                     GUI en modo DRY-RUN (solo simula)
+#   sysaudit --apply             GUI que ejecuta las acciones
+#   sysaudit gui                 alias de la GUI
+#   sysaudit gui --apply         idem
+#
+# Comandos para scripting:
+#   sysaudit collect [-n N] [-i SEC] [--cpu-window S]   Recolecta muestras time-series
+#   sysaudit list   [--session latest] [--top N]        Reporte en texto (no interactivo)
+#   sysaudit doctor                                     Chequeo rapido (2 muestras cortas)
+#   sysaudit baseline save|show|import FILE             Linea base para comparar
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from statistics import median
+
+APP = "sysaudit"
+HOME = Path(os.environ.get("HOME", "/root"))
+DATA_DIR = Path(os.environ.get("SYSAUDIT_DATA", HOME / ".local/share/sysaudit"))
+SESS_DIR = DATA_DIR / "sessions"
+INV_FILE = DATA_DIR / "inventory.json"
+BASELINE_FILE = DATA_DIR / "baseline.json"
+LOG_FILE = DATA_DIR / "actions.log"
+
+IS_ROOT = os.geteuid() == 0
+SUDO = [] if IS_ROOT else (["sudo"] if shutil.which("sudo") else [])
+RESTART_ALERT = 20
+APPLY = False
+
+
+# --------------------------------------------------------------------------
+# utilidades
+# --------------------------------------------------------------------------
+def now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def stamp():
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def run(cmd, timeout=30):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        class _R:
+            returncode = 127
+            stdout = ""
+            stderr = str(exc)
+        return _R()
+
+
+def out(cmd, default=""):
+    p = run(cmd)
+    return p.stdout.strip() if p.returncode == 0 else default
+
+
+def have(cmd):
+    return shutil.which(cmd) is not None
+
+
+def human(n):
+    n = float(n)
+    for u in ("B", "K", "M", "G", "T"):
+        if abs(n) < 1024:
+            return f"{n:.0f}{u}" if u == "B" else f"{n:.1f}{u}"
+        n /= 1024
+    return f"{n:.1f}P"
+
+
+def parse_mem(m):
+    if not m:
+        return 0
+    mm = re.match(r"\s*([\d.]+)\s*([KMGTP]?i?B)", m)
+    if not mm:
+        return 0
+    val = float(mm.group(1))
+    unit = mm.group(2)
+    mult = {"B": 1, "KiB": 1024, "KB": 1000, "MiB": 1024**2, "MB": 1000**2,
+            "GiB": 1024**3, "GB": 1000**3, "TiB": 1024**4, "TB": 1000**4}
+    return int(val * mult.get(unit, 1))
+
+
+def _trim_hist(limit=600):
+    try:
+        lines = HIST_FILE.read_text().splitlines()
+        if len(lines) > limit:
+            HIST_FILE.write_text("\n".join(lines[-limit:]) + "\n")
+    except OSError:
+        pass
+
+
+def log(msg, dry=False):
+    ensure_dirs()
+    tag = "DRY-RUN " if dry else ""
+    line = f"{now_iso()}\t{tag}{msg}"
+    with LOG_FILE.open("a") as fh:
+        fh.write(line + "\n")
+    with HIST_FILE.open("a") as fh:
+        fh.write(f"{datetime.now().strftime('%H:%M:%S')} {tag}{msg}\n")
+    _trim_hist()
+
+
+def hist_event(msg):
+    ensure_dirs()
+    with HIST_FILE.open("a") as fh:
+        fh.write(f"{datetime.now().strftime('%H:%M:%S')} * {msg}\n")
+    _trim_hist()
+
+
+def ensure_dirs():
+    for d in (DATA_DIR, SESS_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+# --------------------------------------------------------------------------
+# lectura /proc
+# --------------------------------------------------------------------------
+def read_proc():
+    total = 0
+    with open("/proc/stat") as fh:
+        parts = fh.readline().split()
+        total = sum(int(x) for x in parts[1:])
+    per = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/stat") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        lp = data.find("(")
+        rp = data.rfind(")")
+        if lp < 0 or rp < 0:
+            continue
+        comm = data[lp + 1:rp]
+        rest = data[rp + 2:].split()
+        try:
+            per[pid] = {
+                "ppid": int(rest[1]),
+                "jiff": int(rest[11]) + int(rest[12]),
+                "rss": int(rest[21]) * 4096,
+                "comm": comm,
+            }
+        except (IndexError, ValueError):
+            continue
+    return total, per
+
+
+_uid_cache = {}
+
+
+def uid_name(uid):
+    if uid not in _uid_cache:
+        try:
+            import pwd
+            _uid_cache[uid] = pwd.getpwuid(uid).pw_name
+        except (KeyError, ImportError):
+            _uid_cache[uid] = str(uid)
+    return _uid_cache[uid]
+
+
+def proc_meta(pid):
+    user, args, cg = "", "", ""
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("Uid:"):
+                user = uid_name(int(line.split()[1]))
+                break
+    except OSError:
+        pass
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        args = " ".join(x.decode("utf-8", "replace") for x in raw.split(b"\0") if x)
+    except OSError:
+        pass
+    try:
+        for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+            parts = line.split(":", 2)
+            if len(parts) == 3:
+                cg = parts[2]
+                break
+    except OSError:
+        pass
+    return user, args, cg
+
+
+def cg_service(cg):
+    if not cg:
+        return ""
+    m = re.search(r"/([^/]+\.service)$", cg)
+    if m:
+        return m.group(1)
+    m = re.search(r"/([^/]+\.scope)$", cg)
+    if m:
+        name = m.group(1)
+        if name.startswith("docker-"):
+            return ""
+        return name
+    return ""
+
+
+def cg_container(cg):
+    m = re.search(r"docker[-/]([0-9a-f]{12,64})(?:\.scope)?", cg)
+    return m.group(1) if m else ""
+
+
+def collect_processes(window):
+    t0, p0 = read_proc()
+    time.sleep(window)
+    t1, p1 = read_proc()
+    dt = max(t1 - t0, 1)
+    rows = []
+    for pid, info in p1.items():
+        prev = p0.get(pid)
+        dj = info["jiff"] - (prev["jiff"] if prev else info["jiff"])
+        cpu = max(dj, 0) / dt * 100.0
+        user, args, cg = proc_meta(pid)
+        rows.append({
+            "pid": int(pid),
+            "ppid": info["ppid"],
+            "user": user,
+            "cpu": round(cpu, 2),
+            "rss": info["rss"],
+            "comm": info["comm"],
+            "args": args[:400],
+            "cgroup": cg,
+            "service": cg_service(cg),
+            "container_id": cg_container(cg),
+        })
+    rows.sort(key=lambda r: -r["cpu"])
+    return rows
+
+
+# --------------------------------------------------------------------------
+# recolectores
+# --------------------------------------------------------------------------
+def collect_services(want_restarts=True):
+    p = run(["systemctl", "list-units", "--type=service", "--all",
+             "--output=json", "--no-pager"])
+    try:
+        units = json.loads(p.stdout or "[]")
+    except json.JSONDecodeError:
+        units = []
+    pf = run(["systemctl", "list-unit-files", "--type=service",
+              "--output=json", "--no-pager"])
+    try:
+        files = {u["unit_file"]: u["state"] for u in json.loads(pf.stdout or "[]")}
+    except json.JSONDecodeError:
+        files = {}
+    rows = []
+    for u in units:
+        name = u.get("unit", "")
+        if not name:
+            continue
+        rec = {
+            "unit": name,
+            "load": u.get("load", ""),
+            "active": u.get("active", ""),
+            "sub": u.get("sub", ""),
+            "desc": u.get("description", ""),
+            "file_state": files.get(name, ""),
+            "restarts": None,
+        }
+        rows.append(rec)
+    if want_restarts:
+        for rec in rows:
+            if rec["active"] in ("active", "activating", "failed", "reloading"):
+                v = out(["systemctl", "show", rec["unit"],
+                         "--property=NRestarts", "--value", "--no-pager"])
+                try:
+                    rec["restarts"] = int(v)
+                except ValueError:
+                    rec["restarts"] = 0
+    return rows
+
+
+DOCKER_OK = None
+
+
+def docker_ok():
+    global DOCKER_OK
+    if DOCKER_OK is None:
+        DOCKER_OK = have("docker") and run(["docker", "ps", "-q"]).returncode == 0
+    return DOCKER_OK
+
+
+def collect_docker():
+    if not docker_ok():
+        return []
+    fmt = ("{{json .}}")
+    p = run(["docker", "ps", "-a", "--format", fmt])
+    stats = {}
+    for ln in out(["docker", "stats", "--no-stream", "--format", fmt]).splitlines():
+        try:
+            d = json.loads(ln)
+            stats[d.get("Name") or d.get("Container")] = d
+        except json.JSONDecodeError:
+            pass
+    rows = []
+    for ln in p.stdout.splitlines():
+        try:
+            d = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        name = d.get("Names", "")
+        st = stats.get(name, {})
+        rows.append({
+            "name": name,
+            "id": d.get("ID", "")[:12],
+            "image": d.get("Image", ""),
+            "state": d.get("State", ""),
+            "status": d.get("Status", ""),
+            "ports": d.get("Ports", ""),
+            "project": d.get("Label") or "",
+            "cpu": st.get("CPUPerc", ""),
+            "mem": st.get("MemUsage", ""),
+            "mem_perc": st.get("MemPerc", ""),
+        })
+    # proyecto compose (segundo pase, barato)
+    proj = out(["docker", "ps", "-a", "--format",
+                '{{.Names}}\t{{.Label "com.docker.compose.project"}}'])
+    pmap = {}
+    for ln in proj.splitlines():
+        if "\t" in ln:
+            n, pr = ln.split("\t", 1)
+            pmap[n] = pr
+    for r in rows:
+        r["project"] = pmap.get(r["name"], "")
+    return rows
+
+
+def container_restart_policy(name):
+    return out(["docker", "inspect", name,
+                "--format", "{{.HostConfig.RestartPolicy.Name}}"])
+
+
+def collect_ports():
+    p = run(["ss", "-tulpnH"])
+    rows = []
+    for ln in p.stdout.splitlines():
+        f = ln.split()
+        if len(f) < 5:
+            continue
+        proc = ""
+        pid = ""
+        m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', ln)
+        if m:
+            proc, pid = m.group(1), m.group(2)
+        rows.append({
+            "proto": f[0], "state": f[1],
+            "local": f[4], "peer": f[5] if len(f) > 5 else "",
+            "process": proc, "pid": pid,
+        })
+    return rows
+
+
+def collect_timers():
+    p = run(["systemctl", "list-timers", "--all", "--no-legend", "--no-pager"])
+    rows = []
+    for ln in p.stdout.splitlines():
+        f = ln.split()
+        unit = next((x for x in f if x.endswith(".timer")), "")
+        if not unit:
+            continue
+        activates = next((x for x in reversed(f) if x.endswith((".service", ".target"))), "")
+        enabled = out(["systemctl", "is-enabled", unit]) or "?"
+        active = out(["systemctl", "is-active", unit]) or "?"
+        rows.append({"unit": unit, "activates": activates,
+                     "enabled": enabled, "active": active})
+    return rows
+
+
+def collect_temps():
+    rows = []
+    if have("sensors"):
+        p = run(["sensors", "-j"])
+        try:
+            data = json.loads(p.stdout or "{}")
+        except json.JSONDecodeError:
+            data = {}
+        for chip, vals in data.items():
+            if not isinstance(vals, dict):
+                continue
+            for key, sub in vals.items():
+                if isinstance(sub, dict) and "temp1_input" in sub:
+                    rows.append({"chip": chip, "label": key,
+                                 "c": round(sub["temp1_input"], 1)})
+                elif isinstance(sub, dict) and key.endswith("_input") and "temp" in key:
+                    rows.append({"chip": chip, "label": key,
+                                 "c": round(sub[key], 1)})
+    seen = {(r["chip"], r["label"]) for r in rows}
+    for z in sorted(Path("/sys/class/thermal").glob("thermal_zone*")):
+        try:
+            t = int((z / "temp").read_text().strip()) / 1000.0
+            typ = (z / "type").read_text().strip()
+        except (OSError, ValueError):
+            continue
+        if (typ, "zone") not in seen:
+            rows.append({"chip": typ, "label": "zone", "c": round(t, 1)})
+            seen.add((typ, "zone"))
+    rows.sort(key=lambda r: -r["c"])
+    return rows
+
+
+def collect_mem():
+    mem = {}
+    with open("/proc/meminfo") as fh:
+        for line in fh:
+            k, _, v = line.partition(":")
+            if k in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                mem[k] = int(v.split()[0]) * 1024
+    mem["used"] = mem.get("MemTotal", 0) - mem.get("MemAvailable", 0)
+    return mem
+
+
+def make_snapshot(window, top=25):
+    procs = collect_processes(window)
+    # resolver nombre de contenedor por id de cgroup
+    docker = collect_docker()
+    id2name = {d["id"]: d["name"] for d in docker}
+    for r in procs:
+        cid = r.get("container_id", "")
+        if cid:
+            r["service"] = ""
+            for full, nm in id2name.items():
+                if cid.startswith(full) or full.startswith(cid[:12]):
+                    r["container"] = nm
+                    break
+    services = collect_services()
+    with open("/proc/loadavg") as fh:
+        load = fh.read().split()[:3]
+    snap = {
+        "ts": now_iso(),
+        "ncpu": os.cpu_count(),
+        "load": load,
+        "mem": collect_mem(),
+        "temps": collect_temps(),
+        "services": services,
+        "docker": docker,
+        "ports": collect_ports(),
+        "processes": procs[:max(top, 40)],
+    }
+    return snap
+
+
+# --------------------------------------------------------------------------
+# inventario persistente (UP / DOWN con estado previo)
+# --------------------------------------------------------------------------
+def load_inv():
+    if INV_FILE.exists():
+        try:
+            return json.loads(INV_FILE.read_text())
+        except json.JSONDecodeError:
+            pass
+    return {"items": {}, "updated": None}
+
+
+def save_inv(inv):
+    ensure_dirs()
+    inv["updated"] = now_iso()
+    tmp = INV_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(inv, indent=1, ensure_ascii=False))
+    tmp.replace(INV_FILE)
+
+
+def is_up_service(s):
+    return s.get("active") in ("active", "activating")
+
+
+def is_up_docker(d):
+    return d.get("state") == "running"
+
+
+def merge_inventory(snap):
+    inv = load_inv()
+    items = inv["items"]
+    ts = snap["ts"]
+
+    for s in snap["services"]:
+        k = "service:" + s["unit"]
+        it = items.setdefault(k, {
+            "type": "service", "name": s["unit"], "managed": False,
+            "first_seen": ts, "prior": {},
+        })
+        live = is_up_service(s)
+        if live:
+            it["status"] = "up"
+            it["managed"] = False
+        elif s.get("active") == "failed":
+            it["status"] = "down" if it.get("status") == "down" else "failed"
+        elif it.get("status") != "down":
+            it["status"] = "inactive"
+        it["enabled"] = s.get("file_state", it.get("enabled", ""))
+        it["active"] = s.get("active", "")
+        it["sub"] = s.get("sub", "")
+        it["desc"] = s.get("desc", it.get("desc", ""))
+        if s.get("restarts") is not None:
+            it["restarts"] = s["restarts"]
+        if (it.get("restarts") or 0) >= RESTART_ALERT and it["status"] in ("up", "failed"):
+            it["note"] = f"crash-loop x{it['restarts']}"
+        it["last_seen"] = ts
+
+    for d in snap["docker"]:
+        k = "container:" + d["name"]
+        it = items.setdefault(k, {
+            "type": "container", "name": d["name"], "managed": False,
+            "first_seen": ts, "prior": {},
+        })
+        if is_up_docker(d):
+            it["status"] = "up"
+            it["managed"] = False
+        elif it.get("status") != "down":
+            it["status"] = "inactive"
+        it["image"] = d.get("image", it.get("image", ""))
+        it["project"] = d.get("project", it.get("project", ""))
+        it["state"] = d.get("state", "")
+        it["status_text"] = d.get("status", "")
+        it["ports"] = d.get("ports", "")
+        it["last_seen"] = ts
+
+    # procesos sueltos: solo los relevantes (cpu alto o que ya seguimos), no ligados a svc/docker
+    for p in snap["processes"]:
+        if p.get("service") or p.get("container"):
+            continue
+        if p["cpu"] < 1.0 and not _tracked_proc(items, p["comm"]):
+            continue
+        k = "process:" + p["comm"]
+        it = items.setdefault(k, {
+            "type": "process", "name": p["comm"], "managed": False,
+            "first_seen": ts, "prior": {},
+        })
+        if it.get("status") == "down" and it.get("managed"):
+            continue
+        it["status"] = "up"
+        it["pid"] = p["pid"]
+        it["user"] = p["user"]
+        it["cpu"] = p["cpu"]
+        it["rss"] = p["rss"]
+        it["args"] = p["args"]
+        it["last_seen"] = ts
+    return inv
+
+
+def _tracked_proc(items, comm):
+    return ("process:" + comm) in items
+
+
+# --------------------------------------------------------------------------
+# acciones UP / DOWN
+# --------------------------------------------------------------------------
+def key_of(kind, name):
+    return f"{kind}:{name}"
+
+
+def show_cmds(cmds):
+    return "\n".join("  " + " ".join(c) for c in cmds)
+
+
+def _exec_cmd(c):
+    tokens = list(c)
+    had_sudo = bool(SUDO) and tokens[:len(SUDO)] == SUDO
+    plain = tokens[len(SUDO):] if had_sudo else tokens
+    p = run(plain, timeout=180)
+    if p.returncode != 0 and had_sudo and plain and plain[0] in ("systemctl", "kill"):
+        p = run(tokens, timeout=180)
+    return p
+
+
+def execute(cmds, title="Accion"):
+    if not cmds:
+        return True
+    if not APPLY:
+        print(f"[DRY-RUN] {title}:")
+        for c in cmds:
+            print("   " + " ".join(c))
+            log(" ".join(c), dry=True)
+        return True
+    log(f"{title}: " + " | ".join(" ".join(c) for c in cmds))
+    for c in cmds:
+        print("$ " + " ".join(c))
+        p = _exec_cmd(c)
+        if p.stdout.strip():
+            print(p.stdout.strip())
+        if p.stderr.strip():
+            print(p.stderr.strip())
+        if p.returncode != 0:
+            print(f"[!] fallo ({p.returncode})")
+    return True
+
+
+def down_service(name, inv):
+    it = inv["items"][key_of("service", name)]
+    prior = {"enabled": it.get("enabled", ""), "active": True}
+    cmds = [SUDO + ["systemctl", "stop", name]]
+    if it.get("enabled") == "enabled":
+        cmds.append(SUDO + ["systemctl", "disable", name])
+    execute(cmds, f"DOWN servicio {name}")
+    if APPLY:
+        it["prior"] = prior
+        it["status"] = "down"
+        it["managed"] = True
+        it["last_change"] = now_iso()
+    return cmds
+
+
+def up_service(name, inv):
+    it = inv["items"][key_of("service", name)]
+    prior = it.get("prior", {})
+    cmds = []
+    if prior.get("enabled") == "enabled":
+        cmds.append(SUDO + ["systemctl", "enable", name])
+    if prior.get("active", True):
+        cmds.append(SUDO + ["systemctl", "start", name])
+    execute(cmds, f"UP servicio {name}")
+    if APPLY:
+        it["status"] = "up"
+        it["managed"] = False
+        it["last_change"] = now_iso()
+    return cmds
+
+
+def down_container(name, inv):
+    it = inv["items"][key_of("container", name)]
+    policy = container_restart_policy(name) or "no"
+    prior = {"running": True, "restart_policy": policy,
+             "project": it.get("project", "")}
+    cmds = []
+    if policy not in ("", "no"):
+        cmds.append(["docker", "update", "--restart=no", name])
+    cmds.append(["docker", "stop", name])
+    execute(cmds, f"DOWN contenedor {name}")
+    if APPLY:
+        it["prior"] = prior
+        it["status"] = "down"
+        it["managed"] = True
+        it["last_change"] = now_iso()
+    return cmds
+
+
+def up_container(name, inv):
+    it = inv["items"][key_of("container", name)]
+    prior = it.get("prior", {})
+    cmds = []
+    if prior.get("running", True):
+        cmds.append(["docker", "start", name])
+    pol = prior.get("restart_policy", "")
+    if pol and pol != "no":
+        cmds.append(["docker", "update", f"--restart={pol}", name])
+    execute(cmds, f"UP contenedor {name}")
+    if APPLY:
+        it["status"] = "up"
+        it["managed"] = False
+        it["last_change"] = now_iso()
+    return cmds
+
+
+def down_process(name, inv):
+    it = inv["items"][key_of("process", name)]
+    pid = it.get("pid")
+    prior = {"argv": it.get("args", ""), "user": it.get("user", ""),
+             "cwd": _cwd(pid)}
+    if not pid:
+        print("[!] no tengo PID actual para", name)
+        return []
+    cmds = [SUDO + ["kill", "-TERM", str(pid)]]
+    execute(cmds, f"DOWN proceso {name} (pid {pid})")
+    if APPLY:
+        it["prior"] = prior
+        it["status"] = "down"
+        it["managed"] = True
+        it["last_change"] = now_iso()
+    return cmds
+
+
+def up_process(name, inv):
+    it = inv["items"][key_of("process", name)]
+    prior = it.get("prior", {}) or {}
+    argv = prior.get("argv", "")
+    user = prior.get("user", "")
+    if not argv:
+        print("[!] no hay argv guardado para", name)
+        return []
+    cwd = prior.get("cwd") or str(HOME)
+    if user and user != "root" and IS_ROOT:
+        cmd = SUDO + ["-u", user, "setsid", "sh", "-c",
+                      f"cd {json.dumps(cwd)} && exec {argv} >/dev/null 2>&1 &"]
+    else:
+        cmd = ["setsid", "sh", "-c",
+               f"cd {json.dumps(cwd)} && exec {argv} >/dev/null 2>&1 &"]
+    execute([cmd], f"UP proceso {name} (relanzar)")
+    if APPLY:
+        it["status"] = "up"
+        it["managed"] = False
+        it["last_change"] = now_iso()
+    return [cmd]
+
+
+def _cwd(pid):
+    if not pid:
+        return ""
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return ""
+
+
+def _timer_entry(inv, name):
+    return inv["items"].setdefault(key_of("timer", name), {
+        "type": "timer", "name": name, "managed": False,
+        "first_seen": now_iso(), "prior": {},
+    })
+
+
+def down_timer(name, inv):
+    it = _timer_entry(inv, name)
+    prior = {"enabled": it.get("enabled", "")}
+    cmds = [SUDO + ["systemctl", "disable", "--now", name]]
+    execute(cmds, f"DOWN timer {name}")
+    if APPLY:
+        it["prior"] = prior
+        it["status"] = "down"
+        it["managed"] = True
+        it["last_change"] = now_iso()
+    return cmds
+
+
+def up_timer(name, inv):
+    it = _timer_entry(inv, name)
+    prior = it.get("prior", {})
+    cmds = []
+    if prior.get("enabled") == "enabled":
+        cmds.append(SUDO + ["systemctl", "enable", "--now", name])
+    else:
+        cmds.append(SUDO + ["systemctl", "start", name])
+    execute(cmds, f"UP timer {name}")
+    if APPLY:
+        it["status"] = "up"
+        it["managed"] = False
+        it["last_change"] = now_iso()
+    return cmds
+
+
+def _kill_port(name):
+    proto, local = name.split(":", 1)
+    row = next((p for p in collect_ports()
+                if p["proto"] == proto and p["local"] == local), None)
+    if not row or not row.get("pid"):
+        msg(f"No encuentro el PID del puerto {local}")
+        return
+    _after_action([SUDO + ["kill", "-TERM", row["pid"]]],
+                  f"MATAR {row.get('process') or local} (pid {row['pid']})")
+
+
+# --------------------------------------------------------------------------
+# analisis time-series
+# --------------------------------------------------------------------------
+def latest_session():
+    if not SESS_DIR.exists():
+        return None
+    dirs = [d for d in SESS_DIR.iterdir()
+            if d.is_dir() and any(d.glob("[0-9]*.json"))]
+    if not dirs:
+        return None
+    return max(dirs, key=lambda d: d.stat().st_mtime)
+
+
+def load_samples(session=None):
+    sdir = Path(session) if session and session != "latest" else latest_session()
+    if not sdir or not sdir.exists():
+        return None, []
+    samples = []
+    for f in sorted(sdir.glob("*.json")):
+        if f.name == "meta.json":
+            continue
+        try:
+            samples.append(json.loads(f.read_text()))
+        except json.JSONDecodeError:
+            pass
+    return sdir, samples
+
+
+def pct(vals, q):
+    if not vals:
+        return 0.0
+    vs = sorted(vals)
+    idx = max(0, min(len(vs) - 1, int(round(q * (len(vs) - 1)))))
+    return vs[idx]
+
+
+def aggregate(samples):
+    agg = {}
+    for s in samples:
+        for p in s.get("processes", []):
+            key = ("service:" + p["service"]) if p.get("service") else \
+                  ("container:" + p["container"]) if p.get("container") else \
+                  ("process:" + p["comm"])
+            a = agg.setdefault(key, {"cpu": [], "rss": [], "kind": key.split(":")[0],
+                                     "name": p.get("service") or p.get("container") or p["comm"]})
+            a["cpu"].append(p["cpu"])
+            a["rss"].append(p["rss"])
+        for d in s.get("docker", []):
+            key = "container:" + d["name"]
+            a = agg.setdefault(key, {"cpu": [], "rss": [], "kind": "container", "name": d["name"]})
+            try:
+                a["cpu"].append(float(str(d.get("cpu", "0")).rstrip("%") or 0))
+            except ValueError:
+                pass
+            a["rss"].append(parse_mem(d.get("mem", "")))
+    result = []
+    for key, a in agg.items():
+        cpu = a["cpu"] or [0]
+        rss = a["rss"] or [0]
+        result.append({
+            "key": key, "kind": a["kind"], "name": a["name"],
+            "cpu_p50": round(pct(cpu, 0.5), 2),
+            "cpu_p95": round(pct(cpu, 0.95), 2),
+            "cpu_max": round(max(cpu), 2),
+            "cpu_avg": round(sum(cpu) / len(cpu), 2),
+            "mem_avg": round(sum(rss) / len(rss)),
+            "mem_max": max(rss),
+            "samples": len(cpu),
+        })
+    result.sort(key=lambda r: (-r["cpu_p95"], -r["mem_avg"]))
+    return result
+
+
+def session_summary(samples):
+    if not samples:
+        return {}
+    loads = [float(s["load"][0]) for s in samples if s.get("load")]
+    temp_max = max((t["c"] for s in samples for t in s.get("temps", [])), default=0)
+    hottest = None
+    for s in samples:
+        for t in s.get("temps", []):
+            if t["c"] == temp_max:
+                hottest = f'{t["chip"]}/{t["label"]}'
+    return {
+        "n": len(samples),
+        "load_avg": round(sum(loads) / len(loads), 2) if loads else 0,
+        "load_max": max(loads) if loads else 0,
+        "temp_max": temp_max,
+        "hottest": hottest,
+        "ncpu": samples[0].get("ncpu"),
+    }
+
+
+def print_report(session=None, top=25):
+    sdir, samples = load_samples(session)
+    if not samples:
+        print("No hay muestras. Corre: sysaudit collect")
+        return 1
+    summ = session_summary(samples)
+    inv = load_inv()
+    print(f"== {APP} :: {sdir.name} ==")
+    print(f"muestras={summ['n']}  ncpu={summ['ncpu']}  load_avg={summ['load_avg']} "
+          f"load_max={summ['load_max']}  temp_max={summ['temp_max']}C ({summ['hottest']})")
+    print()
+    print(f"{'ESTADO':7} {'p95CPU%':>8} {'p50':>6} {'max':>6} {'mem_avg':>9}  ITEM")
+    print("-" * 72)
+    agg = aggregate(samples)
+    shown = 0
+    for r in agg:
+        if r["cpu_p95"] < 0.5 and r["mem_avg"] < 50 * 1024 * 1024:
+            continue
+        it = inv["items"].get(r["key"], {})
+        st = (it.get("status") or "up").upper()
+        if st == "INACTIVE":
+            st = "OFF"
+        note = ("  <" + it["note"]) if it.get("note") else ""
+        print(f"{st:7} {r['cpu_p95']:8.2f} {r['cpu_p50']:6.2f} {r['cpu_max']:6.2f} "
+              f"{human(r['mem_avg']):>9}  {r['kind']}:{r['name']}{note}")
+        shown += 1
+        if shown >= top:
+            break
+    print()
+    crash = [i for i in inv["items"].values()
+             if str(i.get("note", "")).startswith("crash-loop") and i.get("status") != "down"]
+    if crash:
+        print("AVISO crash-loop:")
+        for c in crash:
+            print(f"  - {c['type']}:{c['name']}  ({c['note']})  "
+                  f"-> sysaudit gui  para bajarlo")
+    down = [i for i in inv["items"].values() if i.get("status") == "down"]
+    if down:
+        print(f"\nDOWN gestionados: {len(down)} (visibles en gui para volver a UP)")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# baseline
+# --------------------------------------------------------------------------
+def snapshot_baseline():
+    return {
+        "created": now_iso(),
+        "enabled_services": sorted(s["unit"] for s in collect_services(False)
+                                   if s.get("file_state") == "enabled"),
+        "active_services": sorted(s["unit"] for s in collect_services(False)
+                                  if is_up_service(s)),
+        "docker": sorted(d["name"] for d in collect_docker()),
+        "ports": sorted(p["local"] for p in collect_ports()),
+    }
+
+
+def baseline_cmd(args):
+    if args.action == "save":
+        bl = snapshot_baseline()
+        BASELINE_FILE.write_text(json.dumps(bl, indent=1, ensure_ascii=False))
+        print(f"Baseline guardada en {BASELINE_FILE}")
+        print(f"  servicios enabled: {len(bl['enabled_services'])}  "
+              f"activos: {len(bl['active_services'])}  docker: {len(bl['docker'])}")
+    elif args.action == "show":
+        if not BASELINE_FILE.exists():
+            print("No hay baseline. Usa: sysaudit baseline save")
+            return
+        print(BASELINE_FILE.read_text())
+    elif args.action == "import":
+        src = Path(args.file)
+        if not src.exists():
+            print(f"No existe {src}")
+            return
+        BASELINE_FILE.write_text(src.read_text())
+        print(f"Baseline importada a {BASELINE_FILE}")
+    else:
+        print("Uso: sysaudit baseline save|show|import FILE")
+
+
+def diff_baseline():
+    if not BASELINE_FILE.exists():
+        return None
+    bl = json.loads(BASELINE_FILE.read_text())
+    cur = snapshot_baseline()
+    return {
+        "new_enabled": sorted(set(cur["enabled_services"]) - set(bl["enabled_services"])),
+        "new_active": sorted(set(cur["active_services"]) - set(bl["active_services"])),
+        "new_docker": sorted(set(cur["docker"]) - set(bl["docker"])),
+        "new_ports": sorted(set(cur["ports"]) - set(bl["ports"])),
+    }
+
+
+# --------------------------------------------------------------------------
+# GUI (dialog con color por fila + whiptail de respaldo)
+# --------------------------------------------------------------------------
+DLG = shutil.which("dialog")
+WT = shutil.which("whiptail")
+TUI = DLG or WT
+CAN_TTY = sys.stdin.isatty() and sys.stdout.isatty()
+HIST_FILE = DATA_DIR / "history.log"
+
+# ANSI: 0 negro 1 rojo 2 verde 3 amarillo 4 azul 5 magenta 6 cian 7 blanco
+CC = {"service": "\\Z6", "container": "\\Z2", "process": "\\Z3",
+      "port": "\\Z5", "timer": "\\Z4", "other": "\\Z7"}
+TAG = {"service": "SVC", "container": "CTR", "process": "PRC",
+       "port": "PORT", "timer": "TMR", "other": "OTR"}
+
+
+def colorize(kind, status, text):
+    tag = f"\\Zb{CC.get(kind, '\\Z7')}[{TAG.get(kind, '?')}]\\Zn"
+    st = status.upper()
+    if st in ("DOWN", "FAILED"):
+        badge = f"\\Zb\\Z1[{st}]\\Zn"
+    elif st in ("UP", "RUNNING", "ACTIVE"):
+        badge = f"\\Zb\\Z2[{st}]\\Zn"
+    else:
+        badge = f"\\Zb\\Z3[{st}]\\Zn"
+    return f"{tag} {badge} {text}"
+
+
+def _ui_run(cmd):
+    script = 'exec "$@" 3>&1 1>&2 2>&3'
+    try:
+        return subprocess.run(["bash", "-c", script, "bash", *cmd],
+                              stdin=None, stdout=subprocess.PIPE,
+                              stderr=None, text=True)
+    except OSError:
+        return None
+
+
+def term_size():
+    sz = shutil.get_terminal_size((110, 30))
+    return sz.lines, sz.columns
+
+
+def ui(rows, title=APP, backtitle=None, hist=False, w=112):
+    if not TUI:
+        raise RuntimeError("dialog/whiptail no instalado")
+    _, cols = term_size()
+    w = min(w, max(cols - 2, 60))
+    cmd = [TUI, "--title", title, "--backtitle", backtitle or APP,
+           "--ok-button", "Aceptar", "--cancel-button", "Volver"]
+    if DLG:
+        cmd += ["--colors"]
+    if hist:
+        cmd += ["--tailboxbg", str(HIST_FILE), "4", str(w), "--and-widget"]
+    cmd += rows
+    p = _ui_run(cmd)
+    if p and p.returncode == 0:
+        return p.stdout.strip()
+    return None
+
+
+def wt(rows, height=22, width=100, title=APP, backtitle=None):
+    return ui(rows, title=title, backtitle=backtitle, w=width)
+
+
+def msg(text, title=APP, scroll=False, h=22, w=100, hist=False):
+    if TUI and CAN_TTY:
+        rows = (["--scrolltext"] if scroll else []) + ["--msgbox", text, str(h), str(w)]
+        ui(rows, title=title, hist=hist, w=w)
+    else:
+        print(f"--- {title} ---\n{text}")
+
+
+def yesno(text, title=APP):
+    if TUI and CAN_TTY:
+        cmd = [TUI, "--title", title, "--backtitle", APP,
+               "--yes-button", "Si", "--no-button", "No"]
+        if DLG:
+            cmd += ["--colors"]
+        cmd += ["--yesno", text, "18", "78"]
+        p = _ui_run(cmd)
+        return bool(p and p.returncode == 0)
+    return False
+
+
+def status_tag(it):
+    st = it.get("status", "?")
+    return {"up": "[UP]", "down": "[DOWN]", "inactive": "[OFF]",
+            "failed": "[FAIL]"}.get(st, "[?]")
+
+
+def hw_bits(it, agg, gpu):
+    k = key_of(it["type"], it["name"])
+    a = agg.get(k, {})
+    ram = human(a["mem_avg"]) if a.get("mem_avg") else "-"
+    cpu = (f"{a['cpu_p95']}%" if a.get("cpu_p95") else "-")
+    g = "GPU " if gpu.get(k) else ""
+    return f"{g}RAM:{ram} CPU:{cpu}"
+
+
+def label_service(it, agg, gpu):
+    bits = [status_tag(it), it["name"]]
+    if it.get("desc"):
+        bits.append("- " + it["desc"][:46])
+    if it.get("enabled"):
+        bits.append(it["enabled"])
+    if it.get("restarts"):
+        bits.append(f"rst:{it['restarts']}")
+    if it.get("note"):
+        bits.append(it["note"])
+    bits.append("| " + hw_bits(it, agg, gpu))
+    return " ".join(bits)
+
+
+def label_container(it, agg, gpu):
+    bits = [status_tag(it), it["name"]]
+    if it.get("project"):
+        bits.append("(" + it["project"] + ")")
+    if it.get("image"):
+        bits.append("- " + it["image"][:38])
+    bits.append("| " + hw_bits(it, agg, gpu))
+    return " ".join(bits)
+
+
+def checklist(title, text, items, h=22, w=118, hist=True, listh=None):
+    if not items:
+        msg(text + "\n\n(sin elementos)", title)
+        return []
+    trows, tcols = term_size()
+    w = min(w, max(tcols - 2, 60))
+    maxh = trows - (7 if hist else 2)
+    h = max(8, min(h, maxh))
+    lh = listh or max(4, min(len(items), h - 7))
+    rows = ["--checklist", text, str(h), str(w), str(lh)]
+    for tag, label, on in items:
+        rows += [tag, label, "ON" if on else "OFF"]
+    res = ui(rows, title=title, hist=hist, w=w)
+    if not res:
+        return []
+    quoted = re.findall(r'"([^"]+)"', res)
+    return quoted or res.split()
+
+
+def action_menu(title, text, extra=None):
+    rows = ["--menu", text, "18", "98", "9",
+            "down", "BAJAR (detener y deshabilitar)",
+            "up", "SUBIR (restaurar estado previo)",
+            "detail", "Ver detalles"]
+    if extra:
+        for tag, lab in extra:
+            rows += [tag, lab]
+    rows += ["back", "Volver"]
+    return ui(rows, title=title, hist=True, w=100)
+
+
+def detail_service(it, agg):
+    nm = it.get("name", "?")
+    a = agg.get(key_of("service", nm), {})
+    return "\n".join([
+        f"Servicio: {nm}",
+        f"Descripcion: {it.get('desc', '-')}",
+        f"Estado: {it.get('status')}   enabled: {it.get('enabled', '-')}",
+        f"Restarts: {it.get('restarts', '-')}",
+        f"CPU p95: {a.get('cpu_p95', '-')}%    RAM avg: {human(a.get('mem_avg', 0))}",
+        f"Estado previo recordado: {json.dumps(it.get('prior', {}), ensure_ascii=False)}",
+        f"Nota: {it.get('note', '-')}",
+    ])
+
+
+def detail_container(it, agg):
+    nm = it.get("name", "?")
+    a = agg.get(key_of("container", nm), {})
+    return "\n".join([
+        f"Contenedor: {nm}",
+        f"Imagen: {it.get('image', '-')}",
+        f"Proyecto: {it.get('project', '-')}",
+        f"Estado: {it.get('status')}  ({it.get('status_text', '')})",
+        f"Puertos: {it.get('ports', '-')}",
+        f"CPU p95: {a.get('cpu_p95', '-')}%    RAM avg: {human(a.get('mem_avg', 0))}",
+        f"Estado previo recordado: {json.dumps(it.get('prior', {}), ensure_ascii=False)}",
+    ])
+
+
+def detail_process(it, agg, gpu):
+    nm = it.get("name", "?")
+    a = agg.get(key_of("process", nm), {})
+    return "\n".join([
+        f"Proceso: {nm}",
+        f"PID: {it.get('pid', '-')}    usuario: {it.get('user', '-')}",
+        f"CPU p95: {a.get('cpu_p95', '-')}%    RAM avg: {human(a.get('mem_avg', 0))}",
+        f"Usa GPU: {'si' if gpu.get(key_of('process', nm)) else 'no'}",
+        f"Comando: {it.get('args', '-')}",
+        f"Estado previo: {json.dumps(it.get('prior', {}), ensure_ascii=False)}",
+    ])
+
+
+def gui_services(inv, agg, gpu):
+    while True:
+        allsv = [it for it in inv["items"].values() if it["type"] == "service"]
+        rel = [it for it in allsv
+               if it.get("status") in ("up", "down", "failed")
+               or it.get("managed") or (it.get("restarts") or 0) > 0]
+        rel.sort(key=lambda i: ({"down": 0, "failed": 1, "up": 2}.get(i.get("status"), 3),
+                                -(i.get("restarts") or 0), i["name"]))
+        items = [(it["name"], label_service(it, agg, gpu), False) for it in rel]
+        sel = checklist("Servicios systemd",
+                        "SPACE marca. BAJAR deja el item visible como [DOWN]; "
+                        "SUBIR lo restaura tal como estaba.",
+                        items)
+        if not sel:
+            return
+        act = action_menu("Accion servicios", f"{len(sel)} seleccionado(s)")
+        if not act or act == "back":
+            continue
+        if act == "detail":
+            msg("\n\n".join(detail_service(inv["items"].get(key_of("service", s)) or {"type": "service", "name": s}, agg)
+                            for s in sel), "Detalles", scroll=True, h=26, w=100)
+            continue
+        for name in sel:
+            it = inv["items"].get(key_of("service", name))
+            if not it:
+                continue
+            if act == "down" and it.get("status") in ("up", "failed"):
+                _after_action(down_service(name, inv), f"BAJAR {name}")
+            elif act == "up" and it.get("status") == "down":
+                _after_action(up_service(name, inv), f"SUBIR {name}")
+            elif act == "up":
+                msg(f"{name} ya esta {it.get('status')}")
+        save_inv(inv)
+
+
+def gui_containers(inv, agg, gpu):
+    while True:
+        cs = [it for it in inv["items"].values() if it["type"] == "container"]
+        cs.sort(key=lambda i: (i.get("status") != "up", i["name"]))
+        items = [(it["name"], label_container(it, agg, gpu), False) for it in cs]
+        sel = checklist("Contenedores Docker",
+                        "BAJAR = stop (+restart=no). SUBIR restaura el estado previo "
+                        "(incluye la politica de reinicio). Los [DOWN] quedan visibles.",
+                        items)
+        if not sel:
+            return
+        act = action_menu("Accion contenedores", f"{len(sel)} seleccionado(s)")
+        if not act or act == "back":
+            continue
+        if act == "detail":
+            msg("\n\n".join(detail_container(inv["items"].get(key_of("container", n)) or {"type": "container", "name": n}, agg)
+                            for n in sel), "Detalles", scroll=True, h=26, w=100)
+            continue
+        for name in sel:
+            it = inv["items"].get(key_of("container", name))
+            if not it:
+                continue
+            if act == "down" and it.get("status") == "up":
+                _after_action(down_container(name, inv), f"BAJAR {name}")
+            elif act == "up" and it.get("status") == "down":
+                _after_action(up_container(name, inv), f"SUBIR {name}")
+        save_inv(inv)
+
+
+def gui_processes(samples, gpu):
+    rows = aggregate(samples)
+    agg = {r["key"]: r for r in rows}
+    procs = [r for r in rows if r["kind"] == "process"]
+    inv = load_inv()
+    byname = {}
+    items = []
+    for r in procs[:40]:
+        it = dict(inv["items"].get(r["key"]) or {})
+        if not it.get("pid"):
+            pid = find_pid(r["name"])
+            if pid:
+                u, args, _ = proc_meta(pid)
+                it.update({"pid": pid, "user": u, "args": args})
+        it.setdefault("type", "process")
+        it.setdefault("name", r["name"])
+        byname[r["name"]] = it
+        items.append((r["name"],
+                      f"{r['name']}  CPU p95:{r['cpu_p95']}%  RAM:{human(r['mem_avg'])}"
+                      + ("  [GPU]" if gpu.get(r["key"]) else ""), False))
+    if not items:
+        msg("Sin procesos sueltos relevantes en la sesion.")
+        return
+    sel = checklist("Procesos (top por p95 CPU)",
+                    "Acciones best-effort: se guarda el comando y el cwd para "
+                    "poder relanzarlo luego.", items)
+    if not sel:
+        return
+    act = action_menu("Accion procesos", f"{len(sel)} seleccionado(s)")
+    if not act or act == "back":
+        return
+    if act == "detail":
+        msg("\n\n".join(detail_process(byname.get(n, {"name": n}), agg, gpu)
+                        for n in sel), "Detalles", scroll=True, h=26, w=100)
+        return
+    for name in sel:
+        entry = inv["items"].get(key_of("process", name)) or byname.get(name)
+        if not entry or not entry.get("pid"):
+            msg(f"{name}: sin PID/entrada accionable.")
+            continue
+        inv["items"][key_of("process", name)] = entry
+        if act == "down":
+            _after_action(down_process(name, inv), f"DOWN {name}")
+        elif act == "up":
+            _after_action(up_process(name, inv), f"UP {name}")
+    save_inv(inv)
+
+
+def gpu_info():
+    gpus = []
+    if have("nvidia-smi"):
+        p = run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total",
+                 "--format=csv,noheader,nounits"])
+        for ln in p.stdout.splitlines():
+            c = [x.strip() for x in ln.split(",")]
+            if len(c) >= 4:
+                gpus.append({"name": c[0], "util": c[1] + "% GPU",
+                             "mem": f"{c[2]}/{c[3]} MiB"})
+    if not gpus:
+        for card in sorted(Path("/sys/class/drm").glob("card[0-9]*")):
+            if "-" in card.name:
+                continue
+            vendor = ""
+            try:
+                v = int((card / "device" / "vendor").read_text().strip(), 16)
+                vendor = {0x8086: "Intel", 0x10de: "NVIDIA", 0x1002: "AMD"}.get(v, "")
+            except (OSError, ValueError):
+                pass
+            freq = maxfreq = None
+            for f in ("gt_cur_freq_mhz", "gt_act_freq_mhz"):
+                fp = card / f
+                if fp.exists():
+                    try:
+                        freq = int(fp.read_text().strip())
+                        break
+                    except ValueError:
+                        pass
+            try:
+                maxfreq = int((card / "gt_max_freq_mhz").read_text().strip())
+            except (OSError, ValueError):
+                pass
+            util = f"{freq}/{maxfreq} MHz" if freq is not None else "n/d"
+            gpus.append({"name": f"{vendor} {card.name}".strip(),
+                         "util": util, "mem": "memoria compartida"})
+    return gpus
+
+
+def gpu_users():
+    users = {}
+    for fd in Path("/proc").glob("[0-9]*/fd/*"):
+        try:
+            t = os.readlink(fd)
+        except OSError:
+            continue
+        if t.startswith("/dev/dri/") or t.startswith("/dev/nvidia"):
+            users.setdefault(fd.parts[2], set()).add(Path(t).name)
+    return users
+
+
+def gpu_live_map():
+    users = gpu_users()
+    if not users:
+        return {}
+    id2name = {d["id"]: d["name"] for d in collect_docker()}
+    m = {}
+    for pid in users:
+        _, _, cg = proc_meta(pid)
+        cid = cg_container(cg)
+        svc = cg_service(cg)
+        if cid:
+            for full, nm in id2name.items():
+                if cid.startswith(full) or full.startswith(cid[:12]):
+                    m["container:" + nm] = True
+                    break
+        elif svc:
+            m["service:" + svc] = True
+    return m
+
+
+def find_pid(comm):
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/comm") as fh:
+                if fh.read().strip() == comm:
+                    return int(pid)
+        except OSError:
+            continue
+    return None
+
+
+def quick_check():
+    sdir = SESS_DIR / ("quick-" + stamp())
+    sdir.mkdir(parents=True, exist_ok=True)
+    inv = load_inv()
+    for i in range(2):
+        snap = make_snapshot(1.0, top=25)
+        (sdir / f"{i:03d}.json").write_text(json.dumps(snap, ensure_ascii=False))
+        inv = merge_inventory(snap)
+        save_inv(inv)
+        if i == 0:
+            time.sleep(1)
+    samples = [json.loads(f.read_text()) for f in sorted(sdir.glob("*.json"))]
+    summ = session_summary(samples)
+    agg = aggregate(samples)
+    hot = [r for r in agg if r["cpu_p95"] >= 1][:8]
+    lines = [f"Chequeo rapido ({summ['n']} muestras, live)",
+             f"Load avg: {summ['load_avg']}   Temp max: {summ['temp_max']}C ({summ['hottest']})"]
+    if samples:
+        mem = samples[-1]["mem"]
+        lines.append(f"RAM: {human(mem['used'])} / {human(mem['MemTotal'])}")
+    lines += ["", "Top consumo (p95 CPU):"]
+    for r in hot:
+        lines.append(f"  {r['kind']}:{r['name']}  {r['cpu_p95']}%  {human(r['mem_avg'])}")
+    crash = [i for i in inv["items"].values()
+             if str(i.get("note", "")).startswith("crash-loop") and i.get("status") != "down"]
+    if crash:
+        lines += ["", "Crash-loop detectado:"]
+        for c in crash:
+            lines.append(f"  {c['type']}:{c['name']} ({c['note']})")
+    msg("\n".join(lines), "Chequeo rapido", scroll=True, h=26, w=96)
+    return sdir, samples
+
+
+def gui_hardware(samples):
+    summ = session_summary(samples)
+    txt = [f"CPUs: {summ['ncpu']}   Load avg: {summ['load_avg']} (max {summ['load_max']})",
+           f"Temp max: {summ['temp_max']} C  ({summ['hottest']})"]
+    if samples:
+        mem = samples[-1]["mem"]
+        txt.append(f"RAM: {human(mem['used'])} / {human(mem['MemTotal'])}  "
+                   f"(swap {human(mem.get('SwapTotal', 0))})")
+    txt += ["", "GPU:"]
+    gpus = gpu_info()
+    txt += [f"  {g['name']}  uso:{g['util']}  {g['mem']}" for g in gpus] or ["  no detectada"]
+    users = gpu_users()
+    if users:
+        txt.append(f"  procesos con GPU abierta: {len(users)} "
+                   f"(pids {', '.join(sorted(users)[:15])})")
+    txt += ["", "Temperaturas:"]
+    if samples:
+        for t in samples[-1].get("temps", [])[:12]:
+            txt.append(f"  {t['chip']}/{t['label']}: {t['c']}C")
+    if have("iostat"):
+        p = run(["iostat", "-d", "1", "2"])
+        blocks = p.stdout.strip().split("\n\n")
+        if blocks:
+            txt += ["", "Disco (ultimo bloque iostat):"]
+            txt += ["  " + ln for ln in blocks[-1].splitlines()[-6:]]
+    msg("\n".join(txt), "Hardware: RAM / GPU / Temp / Disco", scroll=True, h=28, w=100)
+
+
+def launch_terminal(argv):
+    import shlex
+    cmd = " ".join(shlex.quote(a) for a in argv)
+    tail = cmd + "; echo; read -rp 'Enter para cerrar...' _"
+    for term, flag in (("x-terminal-emulator", "-e"), ("xfce4-terminal", "-x"),
+                       ("gnome-terminal", "--"), ("konsole", "-e"), ("xterm", "-e")):
+        if shutil.which(term):
+            try:
+                subprocess.Popen([term, flag, "bash", "-lc", tail],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+            except OSError:
+                continue
+    return False
+
+
+def gui_commands():
+    changed = False
+    while True:
+        rows = ["--menu", "Otros comandos", "20", "86", "9",
+                "collect", "Recolectar 6 min (4 x 90s) en terminal nueva",
+                "collectfast", "Recolectar rapido (4 x 5s)",
+                "doctor", "Chequeo doctor",
+                "list", "Reporte en texto",
+                "blsave", "Guardar baseline",
+                "blshow", "Ver baseline",
+                "back", "Volver"]
+        c = wt(rows, title="Otros comandos")
+        if c in (None, "back"):
+            return changed
+        if c in ("collect", "collectfast", "doctor"):
+            args = {"collect": ["collect", "-n", "4", "-i", "90"],
+                    "collectfast": ["collect", "-n", "4", "-i", "5"],
+                    "doctor": ["doctor"]}[c]
+            if launch_terminal([sys.argv[0]] + args):
+                changed = True
+            else:
+                msg("No encontre terminal grafica. Corre en tu terminal:\n\n"
+                    "sysaudit " + " ".join(args))
+        elif c == "list":
+            p = run([sys.argv[0], "list", "--top", "30"])
+            msg(p.stdout or p.stderr, "Reporte", scroll=True, h=30, w=120)
+        elif c == "blsave":
+            bl = snapshot_baseline()
+            BASELINE_FILE.write_text(json.dumps(bl, indent=1, ensure_ascii=False))
+            msg(f"Baseline guardada.\nenabled={len(bl['enabled_services'])}  "
+                f"activos={len(bl['active_services'])}  docker={len(bl['docker'])}",
+                "Baseline")
+        elif c == "blshow":
+            msg(BASELINE_FILE.read_text() if BASELINE_FILE.exists() else "No hay baseline",
+                "Baseline", scroll=True, h=30, w=90)
+
+
+def gui_diff():
+    d = diff_baseline()
+    if d is None:
+        msg("No hay baseline. Corre: sysaudit baseline save")
+        return
+    txt = []
+    for k, title in (("new_enabled", "Servicios nuevos habilitados"),
+                     ("new_active", "Servicios nuevos activos"),
+                     ("new_docker", "Contenedores nuevos"),
+                     ("new_ports", "Puertos nuevos en escucha")):
+        txt.append(f"{title}: {len(d[k])}")
+        for v in d[k][:20]:
+            txt.append("  + " + v)
+        txt.append("")
+    msg("\n".join(txt) or "Sin novedades", "Novedades vs baseline")
+
+
+def gui_log():
+    src = HIST_FILE if HIST_FILE.exists() else LOG_FILE
+    if src.exists():
+        lines = src.read_text().splitlines()[-60:]
+        msg("\n".join(lines) or "vacio", "Historial / acciones", scroll=True, h=26, w=100)
+    else:
+        msg("Sin historial todavia.")
+
+
+def _after_action(cmds, title):
+    if not APPLY:
+        msg("MODO DRY-RUN (no se ejecuto nada)\n\n" + show_cmds(cmds) +
+            "\n\nPara ejecutar de verdad: sysaudit gui --apply", title)
+    else:
+        if yesno(f"Ejecutar ahora?\n\n{show_cmds(cmds)}", title):
+            execute(cmds, title)
+        else:
+            msg("Cancelado")
+
+
+def _detail(kind, name, inv, agg, gpu):
+    if kind == "service":
+        txt = detail_service(inv["items"].get(key_of("service", name)) or {"name": name}, agg)
+    elif kind == "container":
+        txt = detail_container(inv["items"].get(key_of("container", name)) or {"name": name}, agg)
+    elif kind == "process":
+        pid = find_pid(name)
+        it = inv["items"].get(key_of("process", name))
+        if not it and pid:
+            u, args, _ = proc_meta(pid)
+            it = {"name": name, "pid": pid, "user": u, "args": args}
+        txt = detail_process(it or {"name": name}, agg, gpu)
+    elif kind == "port":
+        proto, local = name.split(":", 1)
+        row = next((p for p in collect_ports()
+                    if p["proto"] == proto and p["local"] == local), {})
+        txt = (f"Puerto: {proto} {local}\nProceso: {row.get('process', '-')}\n"
+               f"PID: {row.get('pid', '-')}\nPeer: {row.get('peer', '-')}\n"
+               f"Estado: {row.get('state', '-')}")
+    elif kind == "timer":
+        t = next((t for t in collect_timers() if t["unit"] == name), {})
+        txt = (f"Timer: {name}\nActiva: {t.get('activates', '-')}\n"
+               f"enabled: {t.get('enabled', '-')}\nactive: {t.get('active', '-')}")
+    else:
+        txt = f"{kind}: {name}"
+    msg(txt, f"Detalle {kind}", scroll=True, h=22, w=100, hist=True)
+
+
+def _panel_items(inv, agg, gpu, samples):
+    act, ctr, svc, prc, prt, tmr = [], [], [], [], [], []
+    for it in inv["items"].values():
+        if it.get("type") == "service":
+            if not (it.get("status") in ("up", "down", "failed")
+                    or it.get("managed") or (it.get("restarts") or 0) > 0):
+                continue
+            k = key_of("service", it["name"]); a = agg.get(k, {})
+            m = f"RAM:{human(a.get('mem_avg', 0))} CPU:{a.get('cpu_p95', '-')}%"
+            if gpu.get(k):
+                m = "GPU " + m
+            extra = (it.get("desc", "") or "")[:30]
+            if it.get("note"):
+                extra = (extra + " " + it["note"]).strip()
+            row = (k, colorize("service", it.get("status", "?"),
+                   f"{it['name']} - {extra} | {m}"), False)
+            (act if (it.get("status") in ("down", "failed") or it.get("managed")) else svc).append(row)
+        elif it.get("type") == "container":
+            k = key_of("container", it["name"]); a = agg.get(k, {})
+            m = f"RAM:{human(a.get('mem_avg', 0))} CPU:{a.get('cpu_p95', '-')}%"
+            if gpu.get(k):
+                m = "GPU " + m
+            proj = f"({it.get('project')}) " if it.get("project") else ""
+            ctr.append((k, colorize("container", it.get("status", "?"),
+                       f"{proj}{it['name']} {it.get('image', '')[:22]} | {m}"), False))
+    for r in [x for x in aggregate(samples) if x["kind"] == "process"][:12]:
+        m = f"CPU:{r['cpu_p95']}% RAM:{human(r['mem_avg'])}"
+        if gpu.get(r["key"]):
+            m = "GPU " + m
+        prc.append((r["key"], colorize("process", "up", f"{r['name']} | {m}"), False))
+    for p in collect_ports():
+        prt.append((f"port:{p['proto']}:{p['local']}", colorize("port", "listen",
+                    f"{p['proto']} {p['local']} -> {p['process'] or '-'} "
+                    f"(pid {p['pid'] or '-'})"), False))
+    for t in collect_timers():
+        st = "up" if t["active"] in ("active", "waiting") else "down"
+        tmr.append((f"timer:{t['unit']}", colorize("timer", st,
+                    f"{t['unit']} -> {t['activates']} [{t['enabled']}]"), False))
+    svc.sort(key=lambda x: -agg.get(x[0], {}).get("cpu_p95", 0))
+    counts = f"SVC {len(act) + len(svc)}  CTR {len(ctr)}  PRC {len(prc)}  PORT {len(prt)}  TMR {len(tmr)}"
+    header = (f"{counts}\n"
+              "cian=servicios verde=contenedores amarillo=procesos "
+              "magenta=puertos azul=timers\nSPACE marca; Aceptar = acciones.")
+    return act + ctr + svc[:5] + prc[:5] + prt[:5] + tmr[:5], header
+
+
+def gui_panel(inv, agg, gpu, samples):
+    while True:
+        items, header = _panel_items(inv, agg, gpu, samples)
+        if not items:
+            msg("Sin elementos para mostrar.")
+            return
+        sel = checklist("Panel unificado", header, items, h=999, w=124, hist=True)
+        if not sel:
+            return
+        kinds = {k.split(":", 1)[0] for k in sel}
+        extra = [("kill", "Matar proceso del puerto")] if "port" in kinds else None
+        act = action_menu("Accion unificada", f"{len(sel)} seleccionado(s)", extra=extra)
+        if not act or act == "back":
+            continue
+        for key in sel:
+            kind, name = key.split(":", 1)
+            if act == "detail":
+                _detail(kind, name, inv, agg, gpu)
+                continue
+            if kind == "service":
+                it = inv["items"].get(key, {})
+                if act == "down" and it.get("status") in ("up", "failed"):
+                    _after_action(down_service(name, inv), f"BAJAR {name}")
+                elif act == "up" and it.get("status") == "down":
+                    _after_action(up_service(name, inv), f"SUBIR {name}")
+            elif kind == "container":
+                it = inv["items"].get(key, {})
+                if act == "down" and it.get("status") == "up":
+                    _after_action(down_container(name, inv), f"BAJAR {name}")
+                elif act == "up" and it.get("status") == "down":
+                    _after_action(up_container(name, inv), f"SUBIR {name}")
+            elif kind == "process":
+                entry = inv["items"].get(key)
+                if not entry or not entry.get("pid"):
+                    pid = find_pid(name)
+                    if pid:
+                        u, args, _ = proc_meta(pid)
+                        entry = {"type": "process", "name": name, "pid": pid,
+                                 "user": u, "args": args}
+                        inv["items"][key] = entry
+                if entry:
+                    if act == "down":
+                        _after_action(down_process(name, inv), f"DOWN {name}")
+                    elif act == "up":
+                        _after_action(up_process(name, inv), f"UP {name}")
+            elif kind == "timer":
+                if act == "down":
+                    _after_action(down_timer(name, inv), f"BAJAR timer {name}")
+                elif act == "up":
+                    _after_action(up_timer(name, inv), f"SUBIR timer {name}")
+            elif kind == "port" and act == "kill":
+                _kill_port(name)
+        save_inv(inv)
+        inv = load_inv()
+
+
+def gui(session=None):
+    ensure_dirs()
+    if not (TUI and CAN_TTY):
+        print("GUI requiere terminal interactiva (dialog/whiptail + tty).")
+        print("Prueba:  sysaudit list   o corre 'sysaudit' en tu terminal.")
+        return 1
+    sdir, samples = load_samples(session)
+    if not samples:
+        print("Sin muestras; haciendo chequeo rapido inicial...")
+        sdir, samples = quick_check()
+    inv = load_inv()
+    mode = "APLICAR CAMBIOS" if APPLY else "DRY-RUN (solo simula)"
+    hist_event("GUI abierta (modo " + ("apply" if APPLY else "dry-run") + ")")
+    while True:
+        s = session_summary(samples)
+        agg = {r["key"]: r for r in aggregate(samples)}
+        gpu = gpu_live_map()
+        text = (f"Modo: {mode}\n"
+                f"Load {s['load_avg']}  Temp {s['temp_max']}C ({s['hottest']})  "
+                f"RAM {human(samples[-1]['mem']['used'])}/{human(samples[-1]['mem']['MemTotal'])}\n"
+                f"Items: {len(inv['items'])}   Sesion: {sdir.name if sdir else '-'}")
+        rows = ["--menu", text, "24", "92", "11",
+                "panel", "PANEL UNIFICADO (servicios+contenedores+procesos+puertos+timers)",
+                "quick", "Chequeo rapido (muestreo live)",
+                "hardware", "Hardware: RAM / GPU / Temp / Disco",
+                "commands", "Otros comandos (collect, list, baseline)",
+                "diff", "Novedades vs baseline",
+                "log", "Historial / acciones recientes",
+                "quit", "Salir"]
+        choice = ui(rows, title="sysaudit - Menu principal", hist=True, w=94)
+        if choice in (None, "quit"):
+            return 0
+        if choice == "panel":
+            gui_panel(inv, agg, gpu, samples)
+        elif choice == "quick":
+            sdir, samples = quick_check()
+        elif choice == "hardware":
+            gui_hardware(samples)
+        elif choice == "commands":
+            if gui_commands():
+                s2, samples2 = load_samples()
+                if samples2:
+                    sdir, samples = s2, samples2
+        elif choice == "diff":
+            gui_diff()
+        elif choice == "log":
+            gui_log()
+        inv = load_inv()
+        save_inv(inv)
+
+
+# --------------------------------------------------------------------------
+# comandos
+# --------------------------------------------------------------------------
+def cmd_web(args):
+    from importlib.machinery import SourceFileLoader
+    p = os.path.expanduser("~/.local/bin/sysaudit_web.py")
+    if not os.path.exists(p):
+        print("No encuentro sysaudit_web.py en", p)
+        return 1
+    m = SourceFileLoader("sysaudit_web", p).load_module()
+    m.web(args.port, args.apply_web, not args.no_browser)
+    return 0
+
+
+def cmd_collect(args):
+    ensure_dirs()
+    sid = stamp()
+    sdir = SESS_DIR / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    meta = {"started": now_iso(), "samples": args.samples,
+            "interval": args.interval, "cpu_window": args.cpu_window}
+    print(f"Recolectando {args.samples} muestras cada {args.interval}s "
+          f"(ventana CPU {args.cpu_window}s) -> {sdir}")
+    inv = load_inv()
+    for i in range(args.samples):
+        snap = make_snapshot(args.cpu_window, top=args.top)
+        (sdir / f"{i:03d}.json").write_text(json.dumps(snap, ensure_ascii=False))
+        inv = merge_inventory(snap)
+        save_inv(inv)
+        summ_hot = snap["temps"][0] if snap["temps"] else {"c": 0, "chip": "", "label": ""}
+        print(f"  [{i+1}/{args.samples}] ts={snap['ts']} load={snap['load'][0]} "
+              f"temp_max={summ_hot['c']}C procs={len(snap['processes'])} "
+              f"docker={len(snap['docker'])}")
+        if i < args.samples - 1:
+            time.sleep(args.interval)
+    meta["finished"] = now_iso()
+    (sdir / "meta.json").write_text(json.dumps(meta, indent=1))
+    print()
+    print_report(str(sdir), top=15)
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog=APP, description="Auditoria de recursos y control UP/DOWN")
+    ap.add_argument("--apply", action="store_true",
+                    help="Ejecuta acciones realmente (por defecto dry-run)")
+    sub = ap.add_subparsers(dest="cmd")
+
+    c = sub.add_parser("collect", help="Recolecta muestras time-series")
+    c.add_argument("-n", "--samples", type=int, default=4)
+    c.add_argument("-i", "--interval", type=int, default=90)
+    c.add_argument("--cpu-window", type=float, default=1.0)
+    c.add_argument("--top", type=int, default=25)
+    c.set_defaults(func=cmd_collect)
+
+    l = sub.add_parser("list", help="Reporte en texto")
+    l.add_argument("--session", default="latest")
+    l.add_argument("--top", type=int, default=25)
+    l.set_defaults(func=lambda a: print_report(a.session, a.top))
+
+    g = sub.add_parser("gui", help="Interfaz interactiva")
+    g.add_argument("--session", default="latest")
+    g.add_argument("--apply", dest="apply_gui", action="store_true",
+                   help="Ejecuta acciones realmente (default dry-run)")
+    g.set_defaults(func=lambda a: gui(a.session))
+
+    d = sub.add_parser("doctor", help="Chequeo rapido (2 muestras de 3s) + reporte")
+    d.set_defaults(func=lambda a: cmd_collect(argparse.Namespace(
+        samples=2, interval=2, cpu_window=3.0, top=25)))
+
+    b = sub.add_parser("baseline", help="Linea base")
+    b.add_argument("action", choices=["save", "show", "import"])
+    b.add_argument("file", nargs="?")
+    b.set_defaults(func=baseline_cmd)
+
+    w = sub.add_parser("web", help="Interfaz web de vista unica")
+    w.add_argument("--port", type=int, default=8000)
+    w.add_argument("--apply", dest="apply_web", action="store_true",
+                   help="Ejecuta acciones de verdad (default dry-run)")
+    w.add_argument("--no-browser", action="store_true")
+    w.set_defaults(func=cmd_web)
+
+    args = ap.parse_args()
+    global APPLY
+    APPLY = args.apply or getattr(args, "apply_gui", False) or getattr(args, "apply_web", False)
+    if not args.cmd:
+        return gui()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main() or 0)
+    except KeyboardInterrupt:
+        print("\nInterrumpido.")
+        sys.exit(130)

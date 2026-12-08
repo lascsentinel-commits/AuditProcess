@@ -1,0 +1,50 @@
+name: LASC Security Scan
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  schedule:
+    - cron: '0 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Gitleaks Secret Scan (CLI MIT 100% gratis)
+        run: |
+          GITLEAKS_VER="8.30.1"
+          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --no-banner --redact || true
+        continue-on-error: true
+
+      - name: OSV-Scanner Dependency Audit
+        uses: google/osv-scanner-action/osv-scanner-action@v2.7.1
+        with:
+          scan-args: "-r --skip-git ."
+        continue-on-error: true
+
+      - name: Set up Python & Static Security Scan
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Bandit & Ruff & ShellCheck
+        run: |
+          python -m pip install --upgrade pip
+          pip install bandit ruff
+          bandit -r . --skip B404,B603,B607,B110,B112 -x ./.git,./.venv,./tests,./node_modules || true
+          ruff check --select S113,S310,S324,S501,S506,S602,S608,S701,B006,B018 --exclude .git,.venv,tests,node_modules . || true
+          shopt -s globstar nullglob
+          scripts=(**/*.sh)
+          if [ ${#scripts[@]} -gt 0 ]; then shellcheck -S warning "${scripts[@]}" || true; fi

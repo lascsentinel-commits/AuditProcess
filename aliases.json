@@ -1,0 +1,62 @@
+{
+  "container:lzoc-servb-keycloak-1": {
+    "alias": "Keycloak Auth (Serv-B)",
+    "ref": "Servidor de Identidad, Cuentas y SSO (OAuth2 / Quarkus)"
+  },
+  "container:lzoc-servb-netbox-1": {
+    "alias": "NetBox IPAM Web (Serv-B)",
+    "ref": "Plataforma de Documentación de Red, IPs y Racks (DCIM)"
+  },
+  "container:lzoc-servb-netbox-worker-1": {
+    "alias": "NetBox Background Worker (Serv-B)",
+    "ref": "Cola de tareas asíncronas en segundo plano (RQ Worker)"
+  },
+  "container:lzoc-servb-librenms-1": {
+    "alias": "LibreNMS Monitoreo Red (Serv-B)",
+    "ref": "Sistema de Monitoreo de Redes y Tráfico por SNMP"
+  },
+  "container:lzoc-servb-librenms-db-1": {
+    "alias": "MariaDB LibreNMS (Serv-B)",
+    "ref": "Base de datos relacional MariaDB para métricas de LibreNMS"
+  },
+  "container:lzoc-servb-keycloak-postgres-1": {
+    "alias": "PostgreSQL Keycloak (Serv-B)",
+    "ref": "Base de datos PostgreSQL para usuarios y sesiones de Keycloak"
+  },
+  "container:lzoc-servb-netbox-postgres-1": {
+    "alias": "PostgreSQL NetBox (Serv-B)",
+    "ref": "Base de datos PostgreSQL de activos e inventario de NetBox"
+  },
+  "container:lzoc-servb-netbox-redis-1": {
+    "alias": "Redis NetBox Tasks (Serv-B)",
+    "ref": "Base de datos en memoria Redis (Valkey) para tareas y colas"
+  },
+  "container:lzoc-servb-netbox-redis-cache-1": {
+    "alias": "Redis Cache NetBox (Serv-B)",
+    "ref": "Caché en memoria Redis (Valkey) de alta velocidad"
+  },
+  "process:ManageWSP": {
+    "alias": "Bot WhatsApp Web",
+    "ref": "Automatización WhatsApp vía Puppeteer / Chromium Headless"
+  },
+  "process:redhat.java": {
+    "alias": "Servidor Java JDTLS",
+    "ref": "Indexador y compilador de código Java para el IDE"
+  },
+  "process:ai.opencode.desktop": {
+    "alias": "OpenCode Desktop",
+    "ref": "IDE de programación asistida con Inteligencia Artificial"
+  },
+  "process:ChatGPT": {
+    "alias": "ChatGPT Desktop + Codex",
+    "ref": "Aplicación ChatGPT de escritorio con servidor Codex local"
+  },
+  "process:simplescreenrecorder": {
+    "alias": "Grabador SimpleScreenRecorder",
+    "ref": "Grabador de pantalla y audio del escritorio en tiempo real"
+  },
+  "process:whatsdesk": {
+    "alias": "WhatsDesk (WhatsApp)",
+    "ref": "Cliente de mensajería WhatsApp para Linux"
+  }
+}
